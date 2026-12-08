@@ -168,6 +168,8 @@ class WormholeViewModel(app: Application) : AndroidViewModel(app) {
             var hotspot: HotspotInfo? = null
             WormholeNet.stopHotspot()
             if (useHotspot) {
+                val wm = getApplication<Application>().applicationContext.getSystemService(android.content.Context.WIFI_SERVICE) as android.net.wifi.WifiManager
+                if (!wm.isWifiEnabled) say("Tip: switch Wi-Fi on (no need to connect) for the fast direct link")
                 hotspot = WormholeNet.startHotspot(getApplication())
                 delay(1200) // let the hotspot interface come up and get its address
             }

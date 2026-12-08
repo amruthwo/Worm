@@ -69,7 +69,8 @@ object WormholeNet {
         NetworkInterface.getNetworkInterfaces().toList()
             .filter { it.isUp && !it.isLoopback }
             .flatMap { ni -> ni.inetAddresses.toList().filterIsInstance<Inet4Address>().filter { it.isSiteLocalAddress }.map { ni.name to it.hostAddress!! } }
-            .sortedBy { (name, _) -> if (name.startsWith("wlan")) 0 else 1 }
+            // Our own direct link (Wi-Fi Direct group or hotspot) first, then normal Wi-Fi.
+            .sortedBy { (name, _) -> when { name.startsWith("p2p") || name.startsWith("swlan") || name.startsWith("ap") -> 0; name.startsWith("wlan") -> 1; else -> 2 } }
             .map { it.second }
             .distinct()
     }.getOrDefault(emptyList())
@@ -86,9 +87,67 @@ object WormholeNet {
 
     private var reservation: WifiManager.LocalOnlyHotspotReservation? = null
 
-    /** Starts Android's private "local-only" hotspot (no internet sharing, random name + password). */
+    /**
+     * A private network straight between the two phones. Tries a Wi-Fi Direct group on 5 GHz first
+     * (what Quick Share uses: several times faster); Android's own private hotspot is the fallback,
+     * but phones usually put that on slow 2.4 GHz and apps can't change it.
+     */
+    suspend fun startHotspot(context: Context): HotspotInfo =
+        runCatching { startDirectGroup(context) }.getOrNull() ?: startLocalOnlyHotspot(context)
+
+    private var p2pChannel: android.net.wifi.p2p.WifiP2pManager.Channel? = null
+
+    /** Wi-Fi Direct group owner on 5 GHz. Other phones join it like any Wi-Fi network (name + password). */
     @SuppressLint("MissingPermission")
-    suspend fun startHotspot(context: Context): HotspotInfo = suspendCancellableCoroutine { cont ->
+    private suspend fun startDirectGroup(context: Context): HotspotInfo? {
+        if (Build.VERSION.SDK_INT < 29) return null
+        val p2p = context.applicationContext.getSystemService(android.net.wifi.p2p.WifiP2pManager::class.java) ?: return null
+        directManager = p2p
+        val ch = p2p.initialize(context.applicationContext, Looper.getMainLooper(), null) ?: return null
+        p2pChannel = ch
+        // Clear any group a previous session left behind.
+        suspendCancellableCoroutine<Unit> { c -> p2p.removeGroup(ch, object : android.net.wifi.p2p.WifiP2pManager.ActionListener {
+            override fun onSuccess() { if (c.isActive) c.resume(Unit) }
+            override fun onFailure(reason: Int) { if (c.isActive) c.resume(Unit) }
+        }) }
+        val rnd = java.security.SecureRandom()
+        val abc = "abcdefghjkmnpqrstuvwxyz23456789"
+        fun pick(n: Int) = List(n) { abc[rnd.nextInt(abc.length)] }.joinToString("")
+        val name = "DIRECT-Wm-Worm-${pick(4)}"
+        val pass = pick(12)
+        val config = android.net.wifi.p2p.WifiP2pConfig.Builder()
+            .setNetworkName(name).setPassphrase(pass)
+            .setGroupOperatingBand(android.net.wifi.p2p.WifiP2pConfig.GROUP_OWNER_BAND_5GHZ)
+            .build()
+        val ok = suspendCancellableCoroutine<Boolean> { c -> p2p.createGroup(ch, config, object : android.net.wifi.p2p.WifiP2pManager.ActionListener {
+            override fun onSuccess() { if (c.isActive) c.resume(true) }
+            override fun onFailure(reason: Int) { if (c.isActive) c.resume(false) }
+        }) }
+        if (!ok) { stopDirectGroup(); return null }
+        // The group (and its address) takes a moment to come up.
+        repeat(20) {
+            val g = suspendCancellableCoroutine<android.net.wifi.p2p.WifiP2pGroup?> { c -> p2p.requestGroupInfo(ch) { if (c.isActive) c.resume(it) } }
+            if (g != null && g.isGroupOwner && localAddresses().any { it.startsWith("192.168.49.") }) {
+                return HotspotInfo(g.networkName ?: name, g.passphrase ?: pass, false)
+            }
+            kotlinx.coroutines.delay(300)
+        }
+        stopDirectGroup()
+        return null
+    }
+
+    private fun stopDirectGroup() {
+        val ch = p2pChannel ?: return
+        p2pChannel = null
+        // Context-free: the manager is a system singleton.
+        directManager?.let { p2p -> runCatching { p2p.removeGroup(ch, null) } }
+        if (Build.VERSION.SDK_INT >= 27) runCatching { ch.close() }
+    }
+    private var directManager: android.net.wifi.p2p.WifiP2pManager? = null
+
+    /** Android's private "local-only" hotspot (no internet sharing, random name + password). */
+    @SuppressLint("MissingPermission")
+    private suspend fun startLocalOnlyHotspot(context: Context): HotspotInfo = suspendCancellableCoroutine { cont ->
         val wm = context.applicationContext.getSystemService(WifiManager::class.java)
         wm.startLocalOnlyHotspot(object : WifiManager.LocalOnlyHotspotCallback() {
             override fun onStarted(res: WifiManager.LocalOnlyHotspotReservation) {
@@ -116,6 +175,7 @@ object WormholeNet {
     }
 
     fun stopHotspot() {
+        stopDirectGroup()
         runCatching { reservation?.close() }
         reservation = null
     }
