@@ -27,8 +27,8 @@ android {
         applicationId = "com.worm.app"
         minSdk = 26
         targetSdk = 36
-        versionCode = 17
-        versionName = "0.7.3"
+        versionCode = 18
+        versionName = "0.7.4"
     }
 
     // One fixed key so every build installs as an update over the last.

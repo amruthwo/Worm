@@ -293,7 +293,7 @@ class WormholeServer(
         if (part.length() != offset) return json(Response.Status.BAD_REQUEST, JSONObject().put("error", "offset").put("received", part.length()))
         RandomAccessFile(part, "rw").use { raf ->
             raf.seek(offset)
-            val buf = ByteArray(1 shl 16)
+            val buf = ByteArray(1 shl 18)
             var left = length
             val input = s.inputStream
             val key = "${final.parentFile?.name}/${final.name}"

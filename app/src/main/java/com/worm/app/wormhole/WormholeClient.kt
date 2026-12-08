@@ -121,7 +121,7 @@ class WormholeClient(val base: String, val token: String) {
                     if (append) raf.seek(from) else raf.setLength(0)
                     var done = if (append) from else 0L
                     onBytes(done)
-                    val buf = ByteArray(1 shl 16)
+                    val buf = ByteArray(1 shl 18)
                     c.inputStream.use { input ->
                         while (true) {
                             coroutineContext.ensureActive()
@@ -190,7 +190,7 @@ class WormholeClient(val base: String, val token: String) {
             onBytes(done)
             RandomAccessFile(file, "r").use { raf ->
                 raf.seek(offset)
-                val buf = ByteArray(1 shl 16)
+                val buf = ByteArray(1 shl 18)
                 c.outputStream.use { out ->
                     while (true) {
                         coroutineContext.ensureActive()

@@ -57,6 +57,10 @@ const themeCss = s => `
     aside[epub|type~="footnote"], aside[epub|type~="endnote"], aside[epub|type~="note"], aside[epub|type~="rearnote"] { display: none; }
 `
 
+// Window resizes (DeX, split screen, rotation) change how wide two pages can be.
+let resizeTimer
+window.addEventListener('resize', () => { clearTimeout(resizeTimer); resizeTimer = setTimeout(() => { if (settings?.columns > 1) applySettings(settings) }, 200) })
+
 function applySettings(s) {
     settings = s
     document.documentElement.style.setProperty('--bg', s.bg)
@@ -69,7 +73,10 @@ function applySettings(s) {
     r.setAttribute('flow', s.scrolled ? 'scrolled' : 'paginated')
     r.setAttribute('margin', `${s.margin}px`)
     r.setAttribute('gap', `${Math.max(4, Math.round(s.margin / 4))}%`)
-    r.setAttribute('max-inline-size', '720px')
+    // One page: keep lines a comfortable length. Two pages: let each fill half the screen, so big
+    // tablets and desktop monitors (DeX) don't end up with a narrow spread in a sea of margin.
+    const half = Math.floor(window.innerWidth / 2) - 2 * (s.margin ?? 0)
+    r.setAttribute('max-inline-size', (s.columns ?? 1) > 1 ? `${Math.max(720, half)}px` : '720px')
     r.setAttribute('max-column-count', s.columns ?? 1)
     if (s.instant) r.removeAttribute('animated'); else r.setAttribute('animated', '')
     r.setStyles?.(themeCss(s))

@@ -1,0 +1,2 @@
+- Wormhole transfers are faster: three files at a time, full-speed Wi-Fi, and they keep going with the screen off
+- Two pages side by side fill big screens (tablets, DeX) instead of stopping at a fixed width

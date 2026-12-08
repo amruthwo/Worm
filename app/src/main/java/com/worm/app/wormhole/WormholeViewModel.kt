@@ -17,6 +17,8 @@ import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.cancelChildren
+import kotlinx.coroutines.isActive
 import java.io.File
 import java.security.SecureRandom
 
@@ -141,12 +143,13 @@ class WormholeViewModel(app: Application) : AndroidViewModel(app) {
     private val incomingIds = java.util.concurrent.ConcurrentHashMap<String, Long>()
     private fun incoming(key: String, title: String, done: Long, total: Long, finished: Boolean) = viewModelScope.launch {
         val id = incomingIds.getOrPut(key) {
+            holdRadio(true)
             val t = Transfer(nextId++, title, key.substringAfterLast('/'), sending = false, total = total, state = TransferState.Active)
             _transfers.update { it + t }; t.id
         }
         update(id) { it.copy(done = done, total = total, state = if (finished) TransferState.Done else TransferState.Active) }
         if (finished) {
-            incomingIds.remove(key)
+            if (incomingIds.remove(key) != null) holdRadio(false)
             if (_transfers.value.none { it.state == TransferState.Active }) finishTransferNotice()
         } else {
             val now = System.currentTimeMillis()
@@ -328,6 +331,7 @@ class WormholeViewModel(app: Application) : AndroidViewModel(app) {
     // --------------------------------------------------------------- transfers
 
     private val queue = Channel<Work>(Channel.UNLIMITED)
+    private companion object { const val PARALLEL = 3 }
     private var nextId = 1L
     private var runner: Job? = null
     private val work = mutableMapOf<Long, Work>()
@@ -420,29 +424,76 @@ class WormholeViewModel(app: Application) : AndroidViewModel(app) {
         )
     }
 
-    private suspend fun runQueue() {
+    /**
+     * Three files at a time (multi-file audiobooks finish much sooner), with Wi-Fi held at full
+     * speed and the CPU awake until the last one's done, even with the screen off.
+     */
+    private suspend fun runQueue(): Unit = kotlinx.coroutines.coroutineScope {
         com.worm.app.notify.WormNotify.channels(getApplication())
-        for (w in queue) {
-            val c = _remote.value ?: break
-            val id = w.transfer.id
-            update(id) { it.copy(state = TransferState.Active) }
-            var last = 0L
-            val progress: (Long) -> Unit = { b ->
-                val now = System.currentTimeMillis()
-                if (now - last > 200) { last = now; update(id) { it.copy(done = b) } }
-                if (now - lastNotice > 700) { lastNotice = now; showTransferProgress() }
-            }
-            showTransferProgress()
-            runCatching {
-                when (w) {
-                    is Work.Pull -> c.download(w.bookId, w.index, w.file, w.dest, progress)
-                    is Work.Push -> c.upload(w.file, w.folder, w.offerId, progress)
+        val active = java.util.concurrent.atomic.AtomicInteger(0)
+        holdRadio(true)
+        try {
+            List(PARALLEL) {
+                launch {
+                    for (w in queue) {
+                        val c = _remote.value ?: break
+                        active.incrementAndGet()
+                        try { transfer(c, w) } finally { active.decrementAndGet() }
+                        if (queue.isEmpty && active.get() == 0) finishTransferNotice()
+                    }
                 }
-            }.onSuccess { did ->
-                if (w is Work.Pull && did) { library.notifyMediaStore(File(w.dest, w.file.name).absolutePath); rescanSoon() }
-                update(id) { it.copy(state = if (did) TransferState.Done else TransferState.Skipped, done = it.total) }
-            }.onFailure { e -> update(id) { it.copy(state = TransferState.Failed, error = e.message) } }
-            if (queue.isEmpty) finishTransferNotice()
+            }
+            // Channel stays open for new sends; stop the workers once everything's drained.
+            while (isActive) {
+                delay(1_000)
+                if (queue.isEmpty && active.get() == 0) { coroutineContext.cancelChildren(); break }
+            }
+        } finally {
+            holdRadio(false)
+            // Something sent at the very moment the workers stopped: start again for it.
+            if (!queue.isEmpty) viewModelScope.launch { delay(100); if (runner?.isActive != true) runner = viewModelScope.launch { runQueue() } }
+        }
+    }
+
+    private suspend fun transfer(c: WormholeClient, w: Work) {
+        val id = w.transfer.id
+        update(id) { it.copy(state = TransferState.Active) }
+        var last = 0L
+        val progress: (Long) -> Unit = { b ->
+            val now = System.currentTimeMillis()
+            if (now - last > 200) { last = now; update(id) { it.copy(done = b) } }
+            if (now - lastNotice > 700) { lastNotice = now; showTransferProgress() }
+        }
+        showTransferProgress()
+        runCatching {
+            when (w) {
+                is Work.Pull -> c.download(w.bookId, w.index, w.file, w.dest, progress)
+                is Work.Push -> c.upload(w.file, w.folder, w.offerId, progress)
+            }
+        }.onSuccess { did ->
+            if (w is Work.Pull && did) { library.notifyMediaStore(File(w.dest, w.file.name).absolutePath); rescanSoon() }
+            update(id) { it.copy(state = if (did) TransferState.Done else TransferState.Skipped, done = it.total) }
+        }.onFailure { e -> if (e !is kotlinx.coroutines.CancellationException) update(id) { it.copy(state = TransferState.Failed, error = e.message) } }
+    }
+
+    // Android dials Wi-Fi down to save power when it thinks nothing's happening, and may doze the
+    // CPU with the screen off. Both make transfers crawl, so hold them while anything's moving.
+    private var wifiLock: android.net.wifi.WifiManager.WifiLock? = null
+    private var wakeLock: android.os.PowerManager.WakeLock? = null
+    private var radioHolders = 0
+    @Synchronized private fun holdRadio(on: Boolean) {
+        radioHolders = (radioHolders + if (on) 1 else -1).coerceAtLeast(0)
+        val app = getApplication<Application>()
+        if (radioHolders > 0 && wifiLock == null) {
+            val wm = app.applicationContext.getSystemService(android.content.Context.WIFI_SERVICE) as android.net.wifi.WifiManager
+            val mode = if (android.os.Build.VERSION.SDK_INT >= 29) android.net.wifi.WifiManager.WIFI_MODE_FULL_LOW_LATENCY
+                else @Suppress("DEPRECATION") android.net.wifi.WifiManager.WIFI_MODE_FULL_HIGH_PERF
+            wifiLock = runCatching { wm.createWifiLock(mode, "Worm:wormhole").apply { setReferenceCounted(false); acquire() } }.getOrNull()
+            val pm = app.getSystemService(android.content.Context.POWER_SERVICE) as android.os.PowerManager
+            wakeLock = runCatching { pm.newWakeLock(android.os.PowerManager.PARTIAL_WAKE_LOCK, "Worm:wormhole").apply { setReferenceCounted(false); acquire(60 * 60_000L) } }.getOrNull()
+        } else if (radioHolders == 0) {
+            runCatching { wifiLock?.release() }; wifiLock = null
+            runCatching { wakeLock?.release() }; wakeLock = null
         }
     }
 
@@ -478,6 +529,7 @@ class WormholeViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     override fun onCleared() {
+        radioHolders = 0; holdRadio(false)
         leave()
         super.onCleared()
     }
